@@ -8,9 +8,11 @@ import android.app.TimePickerDialog
 import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
+import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.provider.MediaStore
 import android.view.Gravity
@@ -62,6 +64,8 @@ class MainActivity : AppCompatActivity() {
     private var selectedEventColor = "#007AFF"
     private var currentBackgroundUri: String? = null
     private var isAnimating = false
+    private lateinit var holidayData: HolidayData
+    private var allEvents = mutableListOf<CalendarEvent>()
 
     private val pickImageLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
         if (result.resultCode == RESULT_OK) {
@@ -75,18 +79,39 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private val requestPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { isGranted ->
+        if (isGranted) {
+            Toast.makeText(this, "通知权限已开启", Toast.LENGTH_SHORT).show()
+        } else {
+            Toast.makeText(this, "建议开启通知权限以接收提醒", Toast.LENGTH_LONG).show()
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
 
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            if (ContextCompat.checkSelfPermission(this, android.Manifest.permission.POST_NOTIFICATIONS)
+                != PackageManager.PERMISSION_GRANTED) {
+                requestPermissionLauncher.launch(android.Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+
         sharedPreferences = getSharedPreferences("calendar_prefs", Context.MODE_PRIVATE)
         currentBackgroundUri = sharedPreferences.getString("background_uri", null)
+        holidayData = HolidayData()
 
         initViews()
         setupCalendar()
         loadEvents()
         loadBackground()
         setupMonthNavigation()
+        setupToolbar()
+        loadAllEvents()
+        rescheduleAllReminders()
     }
 
     private fun initViews() {
@@ -113,23 +138,132 @@ class MainActivity : AppCompatActivity() {
         rvEvents.adapter = eventAdapter
     }
 
-    private fun setupMonthNavigation() {
-        btnPrevMonth.setOnClickListener {
-            if (!isAnimating) {
-                changeMonth(-1)
-            }
+    private fun setupToolbar() {
+        val btnToday = findViewById<ImageButton>(R.id.btnToday)
+        val btnSearch = findViewById<ImageButton>(R.id.btnSearch)
+        val btnStats = findViewById<ImageButton>(R.id.btnStats)
+        val btnExport = findViewById<ImageButton>(R.id.btnExport)
+
+        btnToday?.setOnClickListener {
+            currentCalendar = Calendar.getInstance()
+            selectedDate = Calendar.getInstance()
+            updateCalendarDisplay()
+            Toast.makeText(this, "已跳转到今天", Toast.LENGTH_SHORT).show()
         }
 
-        btnNextMonth.setOnClickListener {
-            if (!isAnimating) {
-                changeMonth(1)
+        btnSearch?.setOnClickListener { showSearchDialog() }
+        btnStats?.setOnClickListener { showStatsDialog() }
+        btnExport?.setOnClickListener { exportEvents() }
+    }
+
+    private fun loadAllEvents() {
+        allEvents.clear()
+        allEvents.addAll(events)
+    }
+
+    private fun showSearchDialog() {
+        val dialogView = LayoutInflater.from(this).inflate(R.layout.dialog_search, null)
+        val etKeyword = dialogView.findViewById<TextInputEditText>(R.id.etSearchKeyword)
+        val rvResults = dialogView.findViewById<RecyclerView>(R.id.rvSearchResults)
+        val tvNoResult = dialogView.findViewById<TextView>(R.id.tvNoResult)
+
+        val dialog = AlertDialog.Builder(this)
+            .setView(dialogView)
+            .setPositiveButton("搜索") { _, _ ->
+                val keyword = etKeyword.text.toString().trim()
+                if (keyword.isNotEmpty()) {
+                    val results = allEvents.filter {
+                        it.title.contains(keyword, ignoreCase = true) ||
+                                it.location.contains(keyword, ignoreCase = true)
+                    }
+
+                    if (results.isNotEmpty()) {
+                        rvResults.visibility = View.VISIBLE
+                        tvNoResult.visibility = View.GONE
+                        val searchAdapter = EventAdapter(results) { event ->
+                            currentCalendar.set(event.year, event.month, event.day)
+                            selectedDate = Calendar.getInstance().apply {
+                                set(event.year, event.month, event.day)
+                            }
+                            updateCalendarDisplay()
+                            Toast.makeText(this, "已跳转到 ${event.title}", Toast.LENGTH_SHORT).show()
+                        }
+                        rvResults.layoutManager = LinearLayoutManager(this)
+                        rvResults.adapter = searchAdapter
+                    } else {
+                        rvResults.visibility = View.GONE
+                        tvNoResult.visibility = View.VISIBLE
+                    }
+                } else {
+                    Toast.makeText(this, "请输入搜索关键词", Toast.LENGTH_SHORT).show()
+                }
             }
+            .setNegativeButton("取消", null)
+            .create()
+
+        dialog.show()
+    }
+
+    private fun showStatsDialog() {
+        val totalEvents = allEvents.size
+        val upcomingEvents = allEvents.filter {
+            val eventDate = Calendar.getInstance().apply {
+                set(it.year, it.month, it.day)
+            }
+            eventDate.timeInMillis >= System.currentTimeMillis()
+        }.size
+
+        val statsMessage = """
+            日程统计
+            
+            总日程数：$totalEvents
+            即将到来：$upcomingEvents
+            已完成：${totalEvents - upcomingEvents}
+            本月日程：${events.size}
+        """.trimIndent()
+
+        AlertDialog.Builder(this)
+            .setTitle("统计信息")
+            .setMessage(statsMessage)
+            .setPositiveButton("确定", null)
+            .show()
+    }
+
+    private fun exportEvents() {
+        if (allEvents.isEmpty()) {
+            Toast.makeText(this, "暂无日程可导出", Toast.LENGTH_SHORT).show()
+            return
         }
+
+        val jsonArray = JSONArray()
+        allEvents.forEach { event ->
+            val obj = JSONObject().apply {
+                put("title", event.title)
+                put("startTime", event.startTime)
+                put("endTime", event.endTime)
+                put("location", event.location)
+                put("color", event.color)
+                put("date", "${event.year}-${event.month + 1}-${event.day}")
+            }
+            jsonArray.put(obj)
+        }
+
+        val intent = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_TEXT, jsonArray.toString())
+            putExtra(Intent.EXTRA_SUBJECT, "我的日程备份")
+        }
+
+        startActivity(Intent.createChooser(intent, "导出日程"))
+    }
+
+    private fun setupMonthNavigation() {
+        btnPrevMonth.setOnClickListener { if (!isAnimating) changeMonth(-1) }
+        btnNextMonth.setOnClickListener { if (!isAnimating) changeMonth(1) }
     }
 
     private fun changeMonth(delta: Int) {
         isAnimating = true
-        // 创建动画 - 淡出
         val fadeOut = ObjectAnimator.ofFloat(glCalendar, "alpha", 1f, 0f).apply {
             duration = 150
             interpolator = AccelerateDecelerateInterpolator()
@@ -137,20 +271,14 @@ class MainActivity : AppCompatActivity() {
 
         fadeOut.addListener(object : AnimatorListenerAdapter() {
             override fun onAnimationEnd(animation: Animator) {
-                // 更新日历数据
                 currentCalendar.add(Calendar.MONTH, delta)
                 updateCalendarDisplay()
-
-                // 淡入动画
                 val fadeIn = ObjectAnimator.ofFloat(glCalendar, "alpha", 0f, 1f).apply {
                     duration = 150
                     interpolator = AccelerateDecelerateInterpolator()
                 }
-
                 fadeIn.addListener(object : AnimatorListenerAdapter() {
-                    override fun onAnimationEnd(animation: Animator) {
-                        isAnimating = false
-                    }
+                    override fun onAnimationEnd(animation: Animator) { isAnimating = false }
                 })
                 fadeIn.start()
             }
@@ -160,50 +288,36 @@ class MainActivity : AppCompatActivity() {
 
     private fun setupCalendar() {
         updateCalendarDisplay()
-
         val llTopBar = findViewById<LinearLayout>(R.id.llTopBar)
         llTopBar.setOnClickListener {
-            val year = currentCalendar.get(Calendar.YEAR)
-            val month = currentCalendar.get(Calendar.MONTH)
-
-            DatePickerDialog(this, { _, selectedYear, selectedMonth, _ ->
-                val newCalendar = Calendar.getInstance().apply {
-                    set(selectedYear, selectedMonth, 1)
-                }
-                if (newCalendar.timeInMillis != currentCalendar.timeInMillis) {
-                    currentCalendar = newCalendar
-                    updateCalendarDisplay()
-                }
-            }, year, month, 1).show()
+            DatePickerDialog(this, { _, year, month, _ ->
+                currentCalendar.set(year, month, 1)
+                updateCalendarDisplay()
+            }, currentCalendar.get(Calendar.YEAR), currentCalendar.get(Calendar.MONTH), 1).show()
         }
     }
 
     private fun updateCalendarDisplay() {
-        val dateFormat = SimpleDateFormat("yyyy年M月", Locale.CHINA)
-        tvYearMonth.text = dateFormat.format(currentCalendar.time)
+        tvYearMonth.text = SimpleDateFormat("yyyy年M月", Locale.CHINA).format(currentCalendar.time)
         updateCalendarGrid()
         updateDateInfo()
     }
 
     private fun updateCalendarGrid() {
         glCalendar.removeAllViews()
-
         val firstDayOfMonth = Calendar.getInstance().apply {
             time = currentCalendar.time
             set(Calendar.DAY_OF_MONTH, 1)
         }
-
         val daysInMonth = currentCalendar.getActualMaximum(Calendar.DAY_OF_MONTH)
         val firstDayWeek = firstDayOfMonth.get(Calendar.DAY_OF_WEEK) - 1
-        val totalCells = 42
         val showLunar = sharedPreferences.getBoolean("show_lunar", false)
         val highlightWeekends = sharedPreferences.getBoolean("highlight_weekends", true)
 
-        for (i in 0 until totalCells) {
+        for (i in 0 until 42) {
             val dayNumber = i - firstDayWeek + 1
             val isCurrentMonth = dayNumber in 1..daysInMonth
-            val dayView = createDayView(dayNumber, isCurrentMonth, showLunar, highlightWeekends)
-            glCalendar.addView(dayView)
+            glCalendar.addView(createDayView(dayNumber, isCurrentMonth, showLunar, highlightWeekends))
         }
     }
 
@@ -234,28 +348,36 @@ class MainActivity : AppCompatActivity() {
         }
         linearLayout.addView(dayText)
 
+        if (isCurrentMonth) {
+            holidayData.getHolidayName(currentCalendar.get(Calendar.MONTH) + 1, dayNumber, currentCalendar.get(Calendar.YEAR))?.let {
+                TextView(this).apply {
+                    text = it
+                    textSize = 9f
+                    setTextColor(ContextCompat.getColor(context, R.color.ios_red))
+                    gravity = Gravity.CENTER
+                    maxLines = 1
+                }.also { linearLayout.addView(it) }
+            }
+        }
+
         if (showLunar && isCurrentMonth) {
-            val lunarText = TextView(this).apply {
+            TextView(this).apply {
                 text = getLunarDate(dayNumber)
-                textSize = 10f
+                textSize = 9f
                 setTextColor(ContextCompat.getColor(context, R.color.ios_gray))
                 gravity = Gravity.CENTER
-            }
-            linearLayout.addView(lunarText)
+            }.also { linearLayout.addView(it) }
         }
 
         dayCard.addView(linearLayout)
 
-        // 高亮选中日期
-        if (isCurrentMonth &&
-            dayNumber == selectedDate.get(Calendar.DAY_OF_MONTH) &&
+        if (isCurrentMonth && dayNumber == selectedDate.get(Calendar.DAY_OF_MONTH) &&
             currentCalendar.get(Calendar.YEAR) == selectedDate.get(Calendar.YEAR) &&
             currentCalendar.get(Calendar.MONTH) == selectedDate.get(Calendar.MONTH)) {
             dayCard.setCardBackgroundColor(ContextCompat.getColor(this, R.color.ios_blue))
             dayText.setTextColor(Color.WHITE)
         }
 
-        // 高亮周末
         if (highlightWeekends && isCurrentMonth) {
             val dayOfWeek = getDayOfWeekForDate(dayNumber)
             if (dayOfWeek == 0 || dayOfWeek == 6) {
@@ -274,30 +396,19 @@ class MainActivity : AppCompatActivity() {
                 updateCalendarGrid()
                 updateDateInfo()
                 loadEvents()
-                // 添加点击动画
-                dayCard.animate()
-                    .scaleX(0.95f)
-                    .scaleY(0.95f)
-                    .setDuration(100)
-                    .withEndAction {
-                        dayCard.animate()
-                            .scaleX(1f)
-                            .scaleY(1f)
-                            .setDuration(100)
-                            .start()
-                    }
-                    .start()
+                dayCard.animate().scaleX(0.95f).scaleY(0.95f).setDuration(100).withEndAction {
+                    dayCard.animate().scaleX(1f).scaleY(1f).setDuration(100).start()
+                }.start()
             }
         }
         return dayCard
     }
 
     private fun getDayOfWeekForDate(day: Int): Int {
-        val calendar = Calendar.getInstance().apply {
+        return Calendar.getInstance().apply {
             time = currentCalendar.time
             set(Calendar.DAY_OF_MONTH, day)
-        }
-        return calendar.get(Calendar.DAY_OF_WEEK) - 1
+        }.get(Calendar.DAY_OF_WEEK) - 1
     }
 
     private fun getLunarDate(day: Int): String {
@@ -314,7 +425,7 @@ class MainActivity : AppCompatActivity() {
             val jsonArray = JSONArray(eventsJson)
             for (i in 0 until jsonArray.length()) {
                 val obj = jsonArray.getJSONObject(i)
-                val event = CalendarEvent(
+                events.add(CalendarEvent(
                     id = obj.optString("id", UUID.randomUUID().toString()),
                     title = obj.getString("title"),
                     startTime = obj.getString("startTime"),
@@ -323,23 +434,20 @@ class MainActivity : AppCompatActivity() {
                     color = obj.getString("color"),
                     year = obj.getInt("year"),
                     month = obj.getInt("month"),
-                    day = obj.getInt("day")
-                )
-                events.add(event)
+                    day = obj.getInt("day"),
+                    hasReminder = obj.optBoolean("hasReminder", false)
+                ))
             }
-        } catch (e: Exception) {
-            e.printStackTrace()
-        }
-        eventAdapter = EventAdapter(events) { event ->
-            deleteEvent(event)
-        }
+        } catch (e: Exception) { e.printStackTrace() }
+        eventAdapter = EventAdapter(events) { deleteEvent(it) }
         rvEvents.adapter = eventAdapter
+        loadAllEvents()
     }
 
     private fun saveEvents() {
         val jsonArray = JSONArray()
         events.forEach { event ->
-            val obj = JSONObject().apply {
+            jsonArray.put(JSONObject().apply {
                 put("id", event.id)
                 put("title", event.title)
                 put("startTime", event.startTime)
@@ -349,15 +457,13 @@ class MainActivity : AppCompatActivity() {
                 put("year", event.year)
                 put("month", event.month)
                 put("day", event.day)
-            }
-            jsonArray.put(obj)
+                put("hasReminder", event.hasReminder)
+            })
         }
         sharedPreferences.edit().putString("events_${getDateKey()}", jsonArray.toString()).apply()
     }
 
-    private fun getDateKey(): String {
-        return "${selectedDate.get(Calendar.YEAR)}_${selectedDate.get(Calendar.MONTH)}_${selectedDate.get(Calendar.DAY_OF_MONTH)}"
-    }
+    private fun getDateKey() = "${selectedDate.get(Calendar.YEAR)}_${selectedDate.get(Calendar.MONTH)}_${selectedDate.get(Calendar.DAY_OF_MONTH)}"
 
     private fun showAddEventDialog() {
         val dialogView = LayoutInflater.from(this).inflate(R.layout.dialog_add_event, null)
@@ -365,68 +471,52 @@ class MainActivity : AppCompatActivity() {
         val etStartTime = dialogView.findViewById<TextInputEditText>(R.id.etStartTime)
         val etEndTime = dialogView.findViewById<TextInputEditText>(R.id.etEndTime)
         val etLocation = dialogView.findViewById<TextInputEditText>(R.id.etLocation)
+        val switchReminder = dialogView.findViewById<SwitchMaterial>(R.id.switchReminder)
 
-        val chipRed = dialogView.findViewById<View>(R.id.chipRed)
-        val chipBlue = dialogView.findViewById<View>(R.id.chipBlue)
-        val chipGreen = dialogView.findViewById<View>(R.id.chipGreen)
-        val chipYellow = dialogView.findViewById<View>(R.id.chipYellow)
-        val chipPurple = dialogView.findViewById<View>(R.id.chipPurple)
-
-        chipRed.setOnClickListener {
-            selectedEventColor = "#FF3B30"
-            highlightSelectedChip(chipRed, chipBlue, chipGreen, chipYellow, chipPurple)
-        }
-        chipBlue.setOnClickListener {
-            selectedEventColor = "#007AFF"
-            highlightSelectedChip(chipBlue, chipRed, chipGreen, chipYellow, chipPurple)
-        }
-        chipGreen.setOnClickListener {
-            selectedEventColor = "#34C759"
-            highlightSelectedChip(chipGreen, chipRed, chipBlue, chipYellow, chipPurple)
-        }
-        chipYellow.setOnClickListener {
-            selectedEventColor = "#FFCC00"
-            highlightSelectedChip(chipYellow, chipRed, chipBlue, chipGreen, chipPurple)
-        }
-        chipPurple.setOnClickListener {
-            selectedEventColor = "#AF52DE"
-            highlightSelectedChip(chipPurple, chipRed, chipBlue, chipGreen, chipYellow)
+        val chips = mapOf(
+            R.id.chipRed to "#FF3B30",
+            R.id.chipBlue to "#007AFF",
+            R.id.chipGreen to "#34C759",
+            R.id.chipYellow to "#FFCC00",
+            R.id.chipPurple to "#AF52DE"
+        )
+        chips.forEach { (id, color) ->
+            dialogView.findViewById<View>(id).setOnClickListener {
+                selectedEventColor = color
+                highlightSelectedChip(it, *chips.keys.map { dialogView.findViewById<View>(it) }.toTypedArray())
+            }
         }
 
         etStartTime.setOnClickListener { showTimePickerDialog(etStartTime) }
         etEndTime.setOnClickListener { showTimePickerDialog(etEndTime) }
 
         val dialog = AlertDialog.Builder(this).setView(dialogView).create()
-
         dialogView.findViewById<Button>(R.id.btnCancel).setOnClickListener { dialog.dismiss() }
         dialogView.findViewById<Button>(R.id.btnSave).setOnClickListener {
             val title = etTitle.text.toString()
             val startTime = etStartTime.text.toString()
             val endTime = etEndTime.text.toString()
             val location = etLocation.text.toString()
+            val hasReminder = switchReminder.isChecked
 
             if (title.isNotEmpty() && startTime.isNotEmpty() && endTime.isNotEmpty()) {
                 val event = CalendarEvent(
-                    title = title,
-                    startTime = startTime,
-                    endTime = endTime,
-                    location = location,
-                    color = selectedEventColor,
-                    year = selectedDate.get(Calendar.YEAR),
-                    month = selectedDate.get(Calendar.MONTH),
-                    day = selectedDate.get(Calendar.DAY_OF_MONTH)
+                    title = title, startTime = startTime, endTime = endTime,
+                    location = location, color = selectedEventColor,
+                    year = selectedDate.get(Calendar.YEAR), month = selectedDate.get(Calendar.MONTH),
+                    day = selectedDate.get(Calendar.DAY_OF_MONTH), hasReminder = hasReminder
                 )
                 events.add(event)
                 saveEvents()
                 loadEvents()
+                if (hasReminder) scheduleReminderForEvent(event)
                 dialog.dismiss()
-                Toast.makeText(this, "日程已添加", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, if (hasReminder) "日程已添加，将在开始前5分钟提醒" else "日程已添加", Toast.LENGTH_SHORT).show()
             } else {
                 Toast.makeText(this, "请填写完整信息", Toast.LENGTH_SHORT).show()
             }
         }
-
-        highlightSelectedChip(chipBlue, chipRed, chipGreen, chipYellow, chipPurple)
+        highlightSelectedChip(dialogView.findViewById(R.id.chipBlue), *chips.keys.map { dialogView.findViewById<View>(it) }.toTypedArray())
         dialog.show()
     }
 
@@ -440,10 +530,11 @@ class MainActivity : AppCompatActivity() {
                 R.id.chipPurple -> chip.setBackgroundColor(Color.parseColor("#AF52DE"))
             }
         }
-        val bg = GradientDrawable()
-        bg.shape = GradientDrawable.RECTANGLE
-        bg.cornerRadius = 20f
-        bg.setStroke(8, Color.WHITE)
+        val bg = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = 20f
+            setStroke(8, Color.WHITE)
+        }
         when (selected.id) {
             R.id.chipRed -> bg.setColor(Color.parseColor("#FF3B30"))
             R.id.chipBlue -> bg.setColor(Color.parseColor("#007AFF"))
@@ -462,17 +553,35 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun deleteEvent(event: CalendarEvent) {
+        if (event.hasReminder) ReminderManager(this).cancelReminder(event.id)
         events.remove(event)
         saveEvents()
         loadEvents()
         Toast.makeText(this, "日程已删除", Toast.LENGTH_SHORT).show()
     }
 
+    private fun scheduleReminderForEvent(event: CalendarEvent) {
+        try {
+            val eventTime = Calendar.getInstance().apply {
+                set(event.year, event.month, event.day)
+                val parts = event.startTime.split(":")
+                if (parts.size == 2) {
+                    set(Calendar.HOUR_OF_DAY, parts[0].toInt())
+                    set(Calendar.MINUTE, parts[1].toInt())
+                    set(Calendar.SECOND, 0)
+                }
+            }
+            ReminderManager(this).scheduleReminder(event, eventTime)
+        } catch (e: Exception) { e.printStackTrace() }
+    }
+
+    private fun rescheduleAllReminders() {
+        events.filter { it.hasReminder }.forEach { scheduleReminderForEvent(it) }
+    }
+
     private fun updateDateInfo() {
-        val sdf = SimpleDateFormat("EEEE", Locale.CHINA)
-        tvWeekDay.text = sdf.format(selectedDate.time)
-        val dateSdf = SimpleDateFormat("yyyy年M月d日", Locale.CHINA)
-        tvDate.text = dateSdf.format(selectedDate.time)
+        tvWeekDay.text = SimpleDateFormat("EEEE", Locale.CHINA).format(selectedDate.time)
+        tvDate.text = SimpleDateFormat("yyyy年M月d日", Locale.CHINA).format(selectedDate.time)
     }
 
     private fun showSettingsDialog() {
@@ -495,11 +604,9 @@ class MainActivity : AppCompatActivity() {
         }
         btnChooseColor.setOnClickListener { showColorPickerDialog() }
         btnChooseImage.setOnClickListener {
-            val intent = Intent(Intent.ACTION_PICK, MediaStore.Images.Media.EXTERNAL_CONTENT_URI)
-            pickImageLauncher.launch(intent)
+            pickImageLauncher.launch(Intent(Intent.ACTION_PICK, MediaStore.Images.Media.EXTERNAL_CONTENT_URI))
         }
-
-        AlertDialog.Builder(this).setView(dialogView).setPositiveButton("关闭") { dialog, _ -> dialog.dismiss() }.show()
+        AlertDialog.Builder(this).setView(dialogView).setPositiveButton("关闭") { d, _ -> d.dismiss() }.show()
     }
 
     private fun showColorPickerDialog() {
